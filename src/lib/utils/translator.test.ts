@@ -1,5 +1,7 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { translateMessage, translateMessageBatch } from './translator';
+import { incomingCacheScope, scopedMessageId } from './cache-scope';
+import { DEFAULT_SETTINGS } from '@/types/settings';
 
 // Mock dependencies
 vi.mock('@/lib/cache/factory', () => ({
@@ -75,7 +77,7 @@ describe('Translator Utilities', () => {
 
   it('bulk reads and saves successful grouped units without caching a missing AI result', async () => {
     const existing = { source: 'First.', translations: { ko: '첫째' }, timestamp: Date.now() };
-    mockStorage.getMany = vi.fn().mockResolvedValueOnce(new Map([['a', existing]])).mockResolvedValueOnce(new Map());
+
     mockStorage.setMany = vi.fn().mockResolvedValue(undefined);
     const batch = vi.fn().mockResolvedValue(['둘째', '']);
     vi.mocked(OpenAICompatibleClient).mockImplementation(function () {
@@ -88,6 +90,9 @@ describe('Translator Utilities', () => {
       activeOpenaiPresetId: 'p1',
     } as any);
 
+    const scope = await incomingCacheScope(await getSettings());
+    const key = (id: string) => scopedMessageId(scope, id);
+    mockStorage.getMany = vi.fn().mockResolvedValueOnce(new Map([[key('a'), existing]])).mockResolvedValueOnce(new Map());
     const result = await translateMessageBatch([
       { id: 'a', content: 'First.', groupId: 'm1' },
       { id: 'b', content: 'Second.', groupId: 'm1' },
@@ -97,12 +102,36 @@ describe('Translator Utilities', () => {
     expect(result).toEqual(new Map([['a', '첫째'], ['b', '둘째']]));
     expect(batch).toHaveBeenCalledWith(['Second.', 'Third.'], 'ko', undefined, ['m1', 'm1']);
     expect(mockStorage.getMany).toHaveBeenCalledTimes(2);
-    expect(mockStorage.getMany).toHaveBeenLastCalledWith(['b']);
+    expect(mockStorage.getMany).toHaveBeenLastCalledWith([key('b')]);
     expect(mockStorage.get).not.toHaveBeenCalled();
     expect(mockStorage.setMany).toHaveBeenCalledTimes(1);
     const saved = mockStorage.setMany.mock.calls[0][0] as Map<string, any>;
-    expect([...saved.keys()]).toEqual(['b']);
-    expect(saved.get('b').translations.ko).toBe('둘째');
+    expect([...saved.keys()]).toEqual([key('b')]);
+    expect(saved.get(key('b')).translations.ko).toBe('둘째');
+  });
+
+  it('isolates legacy, provider, model and prompt caches and reuses the original engine on switching back', async () => {
+    const records = new Map<string, any>([['message', { source: 'Hello', translations: { ko: '이전' }, timestamp: 1 }]]);
+    mockStorage.get.mockImplementation(async (id: string) => records.get(id));
+    mockStorage.set.mockImplementation(async (id: string, value: any) => { records.set(id, value); });
+    const chromeSettings = { ...DEFAULT_SETTINGS, translationProvider: 'chrome-builtin' as const };
+    const aiSettings = { ...DEFAULT_SETTINGS, translationProvider: 'openai' as const, activeOpenaiPresetId: 'p', openaiPresets: [{ id: 'p', name: 'AI', baseUrl: 'https://example.com/v1', model: 'a', apiKey: 'secret' }] };
+    chromeBuiltinMocks.translate.mockResolvedValue('크롬');
+    vi.mocked(OpenAICompatibleClient).mockImplementation(function (config) {
+      return { translate: async () => config.model + (config.incomingPrompt || '') } as any;
+    });
+    vi.mocked(getSettings).mockResolvedValue(chromeSettings);
+    expect(await translateMessage('message', 'Hello', 'ko')).toBe('크롬');
+    vi.mocked(getSettings).mockResolvedValue(aiSettings);
+    expect(await translateMessage('message', 'Hello', 'ko')).toBe('a');
+    vi.mocked(getSettings).mockResolvedValue({ ...aiSettings, openaiPresets: [{ ...aiSettings.openaiPresets[0]!, model: 'b' }] });
+    expect(await translateMessage('message', 'Hello', 'ko')).toBe('b');
+    vi.mocked(getSettings).mockResolvedValue({ ...aiSettings, incomingTranslationPrompt: 'casual' });
+    expect(await translateMessage('message', 'Hello', 'ko')).toBe('acasual');
+    vi.mocked(getSettings).mockResolvedValue(chromeSettings);
+    expect(await translateMessage('message', 'Hello', 'ko')).toBe('크롬');
+    expect(chromeBuiltinMocks.translate).toHaveBeenCalledTimes(1);
+    expect([...records.keys()].join(' ')).not.toContain('secret');
   });
 
   it('does not cache a response from a cancelled request', async () => {
@@ -143,7 +172,7 @@ describe('Translator Utilities', () => {
       vi.mocked(getSettings).mockResolvedValue({ translationProvider: 'google', apiKeys: { google: 'key' } } as any);
       expect(await translateMessage('same-id', 'New text.', 'ko')).toBe('새 문장.');
       expect(mockTranslate).toHaveBeenCalledWith('New text.', 'ko');
-      expect(mockStorage.set).toHaveBeenCalledWith('same-id', expect.objectContaining({
+      expect(mockStorage.set).toHaveBeenCalledWith('v2:google:same-id', expect.objectContaining({
         source: 'New text.', translations: { ko: '새 문장.' },
       }));
     });
@@ -172,7 +201,7 @@ describe('Translator Utilities', () => {
       expect(result).toBe(translation);
       expect(mockTranslate).toHaveBeenCalledWith('Hello', 'fr');
       expect(mockStorage.set).toHaveBeenCalledWith(
-        messageId,
+        scopedMessageId('v2:google', messageId),
         expect.objectContaining({
           translations: {
             fr: translation,
@@ -301,7 +330,7 @@ describe('Translator Utilities', () => {
       await translateMessage(messageId, 'Hello', 'es');
 
       expect(mockStorage.set).toHaveBeenCalledWith(
-        messageId,
+        scopedMessageId('v2:google', messageId),
         expect.objectContaining({
           translations: {
             ja: 'こんにちは',

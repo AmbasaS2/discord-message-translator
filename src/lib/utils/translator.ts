@@ -6,6 +6,7 @@ import type { TranslationCacheEntry } from '@/types/cache';
 import type { Settings } from '@/types/settings';
 import { getSettings } from './settings';
 import { validateTranslation } from './translation-validation';
+import { incomingCacheScope, scopedMessageId } from './cache-scope';
 
 export async function translateMessage(
   messageId: string,
@@ -15,10 +16,12 @@ export async function translateMessage(
   snapshot?: Settings,
 ): Promise<string> {
   signal?.throwIfAborted();
+  const settings = snapshot ?? await getSettings();
+  const cacheId = scopedMessageId(await incomingCacheScope(settings), messageId);
   const storage = await createStorage();
 
   // Check cache
-  const cached = await storage.get(messageId);
+  const cached = await storage.get(cacheId);
   signal?.throwIfAborted();
   const hit = cached?.source === text ? validateTranslation(text, cached.translations[targetLang], targetLang) : null;
   if (hit) {
@@ -27,7 +30,6 @@ export async function translateMessage(
   }
 
   // Get settings and create client
-  const settings = snapshot ?? await getSettings();
   signal?.throwIfAborted();
   const client = createTranslationClient(settings);
 
@@ -45,7 +47,7 @@ export async function translateMessage(
   }
 
   // Save to cache
-  const latest = await storage.get(messageId);
+  const latest = await storage.get(cacheId);
   const entry: TranslationCacheEntry = {
     source: text,
     translations: {
@@ -55,7 +57,7 @@ export async function translateMessage(
     timestamp: Date.now(),
   };
   signal?.throwIfAborted();
-  await storage.set(messageId, entry);
+  await storage.set(cacheId, entry);
 
   console.log(`[Translator] Translated and cached message ${messageId}`);
   return translation;
@@ -79,22 +81,25 @@ export async function translateMessageBatch(
   targetLang: string,
   signal?: AbortSignal,
   snapshot?: Settings,
+  onResult?: (id: string, translation: string | null) => void,
 ): Promise<Map<string, string>> {
   signal?.throwIfAborted();
   const storage = await createStorage();
   const settings = snapshot ?? await getSettings();
   const results = new Map<string, string>();
 
-  const cachedEntries = await readCachedEntries(storage, messages.map(message => message.id));
+  const scope = await incomingCacheScope(settings);
+  const key = (id: string) => scopedMessageId(scope, id);
+  const cachedEntries = await readCachedEntries(storage, messages.map(message => key(message.id)));
   signal?.throwIfAborted();
   const uncachedMessages: typeof messages = [];
   const uncachedTexts: string[] = [];
 
   for (const message of messages) {
-    const cached = cachedEntries.get(message.id);
+    const cached = cachedEntries.get(key(message.id));
     const hit = cached?.source === message.content
       ? validateTranslation(message.content, cached.translations[targetLang], targetLang) : null;
-    if (hit) results.set(message.id, hit);
+    if (hit) { results.set(message.id, hit); onResult?.(message.id, hit); }
     else {
       uncachedMessages.push(message);
       uncachedTexts.push(message.content);
@@ -109,24 +114,42 @@ export async function translateMessageBatch(
   // Call batch translation API
   const client = createTranslationClient(settings);
   let translations: string[];
-  const callBatch = (texts: string[], groups?: string[]) => signal
-    ? client.translateBatch(texts, targetLang, undefined, groups, signal)
-    : groups ? client.translateBatch(texts, targetLang, undefined, groups) : client.translateBatch(texts, targetLang);
+  const cacheable = new Map<string, { source: string; translation: string }>();
+  const completed = new Set<number>();
+  const publish = (index: number, raw: string | undefined) => {
+    if (signal?.aborted || completed.has(index)) return;
+    const message = uncachedMessages[index];
+    if (!message) return;
+    const translation = validateTranslation(message.content, raw, targetLang);
+    // Wait for the final response before declaring a missing/invalid result.
+    if (translation === null) return;
+    completed.add(index);
+    results.set(message.id, translation);
+    if (settings.translationProvider !== 'chrome-builtin' || translation !== message.content) {
+      cacheable.set(key(message.id), { source: message.content, translation });
+    }
+    onResult?.(message.id, translation);
+  };
+  const callBatch = (texts: string[], groups?: string[], offset = 0) => {
+    const progress = onResult ? (index: number, value: string) => publish(offset + index, value) : undefined;
+    return progress ? client.translateBatch(texts, targetLang, undefined, groups, signal, progress)
+      : signal ? client.translateBatch(texts, targetLang, undefined, groups, signal)
+      : groups ? client.translateBatch(texts, targetLang, undefined, groups) : client.translateBatch(texts, targetLang);
+  };
 
   try {
     if (settings.translationProvider === 'openai' && uncachedMessages.some(message => message.groupId !== undefined)) {
       translations = await callBatch(uncachedTexts, uncachedMessages.map(message => message.groupId ?? message.id));
     } else if (settings.translationProvider === 'google' || settings.translationProvider === 'deepl') {
-      // Respect the services' request size and item limits, while keeping
-      // ordinary short messages in one request.
       const encoder = new TextEncoder();
       const ranges = planBatchRanges(uncachedTexts.map(text => encoder.encode(JSON.stringify(text)).length + 1),
         90 * 1024, settings.translationProvider === 'deepl' ? 50 : 128);
       translations = [];
       for (const range of ranges) {
         signal?.throwIfAborted();
-        const part = await callBatch(uncachedTexts.slice(range.start, range.end));
+        const part = await callBatch(uncachedTexts.slice(range.start, range.end), undefined, range.start);
         if (part.length !== range.end - range.start) throw new Error('Translation batch result count mismatch');
+        part.forEach((value, index) => publish(range.start + index, value));
         translations.push(...part);
       }
     } else {
@@ -143,15 +166,9 @@ export async function translateMessageBatch(
     throw new Error('[Translator] translateBatch returned a mismatched number of results');
   }
 
-  const cacheable = new Map<string, { source: string; translation: string }>();
-  for (let i = 0; i < uncachedMessages.length; i++) {
-    const message = uncachedMessages[i];
-    if (message === undefined) continue;
-    const translation = validateTranslation(message.content, translations[i], targetLang);
-    if (translation === null) continue;
-    results.set(message.id, translation);
-    if (settings.translationProvider === 'chrome-builtin' && translation === message.content) continue;
-    cacheable.set(message.id, { source: message.content, translation });
+  translations.forEach((value, index) => publish(index, value));
+  for (let index = 0; index < uncachedMessages.length; index++) {
+    if (!completed.has(index)) onResult?.(uncachedMessages[index]!.id, null);
   }
 
   if (cacheable.size) {

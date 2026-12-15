@@ -19,6 +19,8 @@ export interface Settings {
   activeOpenaiPresetId: string | null;
 
   // Translation settings
+  incomingTranslationPrompt: string; // Empty uses the built-in chat prompt.
+  incomingContext: boolean; // Opt in to reference other messages in the same request.
   targetLanguage: string; // e.g., "ja", "en", "de"
   bilingualGranularity: 'message' | 'paragraph' | 'sentence';
   translationMode: 'replace' | 'append'; // Replace original or append translation
@@ -48,6 +50,8 @@ export const DEFAULT_SETTINGS: Settings = {
   apiKeys: {},
   openaiPresets: [],
   activeOpenaiPresetId: null,
+  incomingTranslationPrompt: '',
+  incomingContext: false,
   targetLanguage: 'ja',
   translationMode: 'replace',
   bilingualGranularity: 'message',

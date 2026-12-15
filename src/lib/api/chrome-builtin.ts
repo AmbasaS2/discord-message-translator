@@ -2,6 +2,7 @@
 
 import { ChromeLanguageDetector } from './chrome-language-detector';
 import { isSameLanguage } from '@/lib/utils/language';
+import { RequestQueue } from '@/lib/utils/async-control';
 
 export type AvailabilityStatus = 'unavailable' | 'downloadable' | 'downloading' | 'available';
 
@@ -32,8 +33,10 @@ function reportBrowserFailure(context: string, error: unknown): void {
 export class ChromeBuiltinTranslator {
   // Stores the create() promise (not the resolved Translator) so concurrent
   // callers for the same pair share one Translator.create() call.
+  private readonly nativeQueue = new RequestQueue(3);
   private translatorCache: Map<string, Promise<Translator>> = new Map();
   private availabilityCache = new Map<string, { status: AvailabilityStatus; expiresAt: number }>();
+  private availabilityInFlight = new Map<string, Promise<AvailabilityStatus>>();
   private retryAfter = new Map<string, number>();
   // Memoized so concurrent detectSource() calls share one init attempt and a
   // failure is only logged once, instead of once per text in the batch.
@@ -207,20 +210,27 @@ export class ChromeBuiltinTranslator {
       return cached.status;
     }
 
-    try {
-      const status = (await Translator.availability({
-        sourceLanguage: normalizedSource,
-        targetLanguage: normalizedTarget,
-      })) as AvailabilityStatus;
-      this.availabilityCache.set(pairKey, {
-        status,
-        expiresAt: status === 'available' ? Infinity : Date.now() + PAIR_RETRY_DELAY_MS,
-      });
-      return status;
-    } catch (error) {
-      this.recordFailure(pairKey, 'availability', error);
-      return 'unavailable';
-    }
+    const pending = this.availabilityInFlight.get(pairKey);
+    if (pending) return pending;
+    const check = (async () => {
+      try {
+        const status = (await Translator.availability({
+          sourceLanguage: normalizedSource,
+          targetLanguage: normalizedTarget,
+        })) as AvailabilityStatus;
+        this.availabilityCache.set(pairKey, {
+          status,
+          expiresAt: status === 'available' ? Infinity : Date.now() + PAIR_RETRY_DELAY_MS,
+        });
+        return status;
+      } catch (error) {
+        this.recordFailure(pairKey, 'availability', error);
+        return 'unavailable';
+      }
+    })();
+    this.availabilityInFlight.set(pairKey, check);
+    try { return await check; }
+    finally { if (this.availabilityInFlight.get(pairKey) === check) this.availabilityInFlight.delete(pairKey); }
   }
 
   /**
@@ -235,6 +245,7 @@ export class ChromeBuiltinTranslator {
     normalizedTarget: string,
     results: string[],
     signal?: AbortSignal,
+    onResult?: (index: number, translation: string) => void,
   ): Promise<void> {
     signal?.throwIfAborted();
     const pairKey = `${normalizedSource}-${normalizedTarget}`;
@@ -267,22 +278,33 @@ export class ChromeBuiltinTranslator {
       return;
     }
 
-    for (let j = 0; j < indices.length; j++) {
-      signal?.throwIfAborted();
-      const index = indices[j];
-      const text = groupTexts[j];
-      if (index === undefined || text === undefined) continue;
-
-      try {
-        results[index] = await translator.translate(text);
+    let next = 0;
+    const worker = async () => {
+      while (next < indices.length) {
         signal?.throwIfAborted();
-      } catch (error) {
-        signal?.throwIfAborted();
-        this.recordFailure(pairKey, 'translate', error);
-        results[index] = text;
-        if (this.coolingDown(pairKey)) break;
+        if (this.coolingDown(pairKey)) return;
+        const j = next++;
+        const index = indices[j];
+        const text = groupTexts[j];
+        if (index === undefined || text === undefined) continue;
+        // Limit native work across all simultaneous batches, not per caller.
+        await this.nativeQueue.add(async () => {
+          if (signal?.aborted || this.coolingDown(pairKey)) return;
+          try {
+            const translated = await (signal ? translator.translate(text, { signal }) : translator.translate(text));
+            if (signal?.aborted) return;
+            results[index] = translated;
+            onResult?.(index, translated);
+          } catch (error) {
+            if (signal?.aborted) return;
+            this.recordFailure(pairKey, 'translate', error);
+            results[index] = text;
+          }
+        });
       }
-    }
+    };
+    await Promise.all(Array.from({ length: Math.min(3, indices.length) }, worker));
+    signal?.throwIfAborted();
   }
 
   /**
@@ -311,6 +333,7 @@ export class ChromeBuiltinTranslator {
     sourceLanguage?: string,
     _groupIds?: readonly string[],
     signal?: AbortSignal,
+    onResult?: (index: number, translation: string) => void,
   ): Promise<string[]> {
     signal?.throwIfAborted();
     if (texts.length === 0) {
@@ -329,7 +352,7 @@ export class ChromeBuiltinTranslator {
     if (sourceLanguage) {
       const normalizedSource = ChromeBuiltinTranslator.normalizeLanguageCode(sourceLanguage);
       const indices = texts.map((_, i) => i);
-      await this.translateGroup(texts, indices, normalizedSource, normalizedTarget, results, signal);
+      await this.translateGroup(texts, indices, normalizedSource, normalizedTarget, results, signal, onResult);
       signal?.throwIfAborted();
       return results;
     }
@@ -347,6 +370,7 @@ export class ChromeBuiltinTranslator {
 
       if (isSameLanguage(detected, targetLanguage)) {
         results[i] = text;
+        onResult?.(i, text);
         continue;
       }
 
@@ -357,9 +381,8 @@ export class ChromeBuiltinTranslator {
       groups.set(normalizedSource, group);
     }
 
-    for (const [normalizedSource, group] of groups) {
-      await this.translateGroup(group.texts, group.indices, normalizedSource, normalizedTarget, results, signal);
-    }
+    await Promise.all(Array.from(groups, ([normalizedSource, group]) =>
+      this.translateGroup(group.texts, group.indices, normalizedSource, normalizedTarget, results, signal, onResult)));
 
     signal?.throwIfAborted();
     return results;

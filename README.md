@@ -221,7 +221,7 @@ options page (detailed configuration). Open the options page from the popup's
 
 - IndexedDB migration for unlimited cache storage
 - Enhanced error handling and retry logic
-- Custom translation prompts for LLM providers
+
 - Translation quality feedback system
 
 ## Licence
@@ -244,14 +244,22 @@ Future verified builds use ordinary three-part version numbers in the package, m
 
 ### Bilingual reading layout
 
-When Show Both is selected, choose whole message (the existing default), paragraph, or sentence in the popup or incoming settings. Paragraph and sentence layouts interleave each source unit with its translation in chat and supported embed bodies, preserving live source links, mentions and list structure. Code blocks remain untouched. Search previews, channel labels, short reply previews and forum card titles keep their existing compact layout. Refresh Discord to apply to already translated messages. All four display modes (whole message, paragraph pairs, sentence pairs, and replacement) share the same canonical source-unit IDs and verified cached translations. Changing the layout does not require translating successful cached units again. Exceptionally fragmented messages fall back to the same bounded block layout in all modes. No new observers, polling or background work are introduced.
+When Show Both is selected, choose whole message (the existing default), paragraph, or sentence in the popup or incoming settings. Paragraph and sentence layouts interleave each source unit with its translation in chat and supported embed bodies, preserving live source links, mentions and list structure. Code blocks remain untouched. Search previews, channel labels, short reply previews and forum card titles keep their existing compact layout. Changes to the incoming display mode are applied to mounted messages automatically. All four display modes (whole message, paragraph pairs, sentence pairs, and replacement) share the same canonical source-unit IDs and verified cached translations. Changing the layout does not require translating successful cached units again. Exceptionally fragmented messages fall back to the same bounded block layout in all modes. No new observers, polling or background work are introduced.
 
 AI batches follow the request length and configured output-token budget instead of splitting every five items. Units from the same message are grouped for context and share their canonical cache IDs. Missing aligned results are not retried individually: the source remains visible and successful results are retained. Visibility events cannot enqueue another job for a message already waiting or translating. The specialized PLaMo path still requires separate text requests.
 
 Visible batches also read translation-cache entries together and save usable results in one storage operation. A truncated AI response retains complete indexed objects without guessing their alignment or issuing another paid request.
 
+### Incoming chat quality and responsiveness
+
+Incoming AI translation has its own editable conversational style prompt. Its default emphasizes natural chat, Korean speech levels, implied subjects, register and meaning rather than literal wording. Optional nearby-message context is off by default; when enabled it lets the model reference other visible messages already included in the same request. It does not collect additional conversation history or mix message content. Outgoing draft style remains independent.
+
+Chrome translation avoids duplicate language detection, shares pending language-pair initialization, and runs up to three native text translations at once. Visible messages are collected in a bounded 50 ms window. Completed message translations render without waiting for the entire batch; streaming AI responses progressively render independently completed indexed messages. Within one bilingual message, aligned units still finish together.
+
+Cache entries are isolated by engine and, for AI, by connection, model, request parameters, incoming style and context setting. Existing unscoped translation records expire normally but are no longer reused because their engine cannot be identified. Switching an incoming engine, model or style refreshes mounted views without requiring a page reload. API connections and saved preferences are retained.
+
 ### Source validation and cancellation
 
 Cached units include their exact local source text; old entries without source metadata are not reused until translated again on demand. This does not clear the cache or stored connections. Indexed results are checked for missing, repeated, unknown or malformed placeholders and conservatively checked for obvious wrong-script prose before caching. These local checks cannot prove semantic accuracy. Original text and usable translations are retained when alignment is incomplete; there is no paid per-item retry.
 
-The existing message mutation observer also handles character-data edits, filtering unrelated changes and owned translation insertions. Only changed source elements lose their stale view; identical source remounts can reuse the completed alignment. The existing request queue cancels fully obsolete jobs on source edits, channel changes, disconnection, disabling auto-translation or incoming request-setting changes. A shared batch can finish if it still contains needed messages. Remote transport cancellation is best effort: a provider may have already billed or processed a transmitted request. The native Chrome translator stops between units without destroying shared model instances. No additional MutationObserver, IntersectionObserver, recurring timer, polling or whole-page layout redraw is introduced.
+The existing message mutation observer also handles character-data edits, filtering unrelated changes and owned translation insertions. Only changed source elements lose their stale view; identical source remounts can reuse the completed alignment. The existing request queue cancels fully obsolete jobs on source edits, channel changes, disconnection, disabling auto-translation or incoming request-setting changes. A shared batch can finish if it still contains needed messages. Remote transport cancellation is best effort: a provider may have already billed or processed a transmitted request. Native Chrome translation also receives the cancellation signal without destroying shared model instances. No additional MutationObserver, IntersectionObserver, recurring timer, polling or whole-page layout redraw is introduced.

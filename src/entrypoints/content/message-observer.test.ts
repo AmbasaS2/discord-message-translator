@@ -373,6 +373,28 @@ describe('batched remote visibility', () => {
     vi.useRealTimers();
     vi.unstubAllGlobals();
   });
+  it('renders a completed message before the remaining batch and ignores progress after cancellation', async () => {
+    let complete!: () => void;
+    let late!: () => void;
+    vi.mocked(getSettings).mockResolvedValue({ ...DEFAULT_SETTINGS, translationProvider: 'openai', translationMode: 'append', bilingualGranularity: 'message' });
+    vi.mocked(translateMessageBatch).mockImplementationOnce((items, _lang, _signal, _settings, progress) => new Promise(resolve => {
+      progress?.(items[0]!.id, '첫째 번역');
+      late = () => progress?.(items[1]!.id, '늦은 번역');
+      complete = () => resolve(new Map(items.map(({ id }) => [id, '번역'])));
+    }));
+    const nodes = [message(601, 'First.'), message(602, 'Second.')];
+    document.body.append(...nodes);
+    observer.start();
+    await show(...nodes);
+    expect(nodes[0]!.textContent).toContain('첫째 번역');
+    expect(nodes[1]!.textContent).not.toContain('늦은 번역');
+    observer.stop();
+    late();
+    complete();
+    await vi.advanceTimersByTimeAsync(120);
+    expect(nodes[1]!.textContent).not.toContain('늦은 번역');
+  });
+
   it('batches fewer than ten visible messages and never enqueues an in-flight message twice', async () => {
     let complete!: (value: Map<string, string>) => void;
     vi.mocked(translateMessageBatch).mockImplementationOnce(items => new Promise(resolve => {

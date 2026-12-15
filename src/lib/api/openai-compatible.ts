@@ -9,6 +9,8 @@ interface OpenAIConfig {
   purpose?: TranslationPurpose;
   draftPrompt?: string;
   draftPromptEnabled?: boolean;
+  incomingPrompt?: string;
+  incomingContext?: boolean;
 }
 
 interface ChatMessage {
@@ -34,6 +36,7 @@ export interface CompletionRequest {
   url: string;
   apiKey: string;
   body: Record<string, unknown>;
+  reportProgress?: boolean;
 }
 
 export interface CompletionResult {
@@ -43,7 +46,7 @@ export interface CompletionResult {
 }
 
 /** Performs one chat-completions HTTP request. Injected so the content script can run it in the background. */
-export type CompletionTransport = (request: CompletionRequest, signal?: AbortSignal) => Promise<CompletionResult>;
+export type CompletionTransport = (request: CompletionRequest, signal?: AbortSignal, onContent?: (content: string) => void) => Promise<CompletionResult>;
 
 // Reasoning models can think for a long time before the answer completes, so
 // the limit is generous.
@@ -166,6 +169,7 @@ export function parseIndexedTranslations(content: string, count: number): Map<nu
 export async function fetchChatCompletion(
   request: CompletionRequest,
   signal?: AbortSignal,
+  onContent?: (content: string) => void,
 ): Promise<CompletionResult> {
   signal?.throwIfAborted();
   const controller = new AbortController();
@@ -233,6 +237,8 @@ export async function fetchChatCompletion(
         // GLM/DeepSeek stream `reasoning_content`; OpenRouter and others use `reasoning`.
         result.reasoning += delta?.reasoning_content || delta?.reasoning || '';
         result.content += delta?.content ?? '';
+        // Indexed translations can be rendered once a full object arrives.
+        if (delta?.content?.includes('}')) onContent?.(result.content);
         if (choice?.finish_reason) result.finishReason = choice.finish_reason;
       }
     }
@@ -298,7 +304,7 @@ export class OpenAICompatibleClient {
     const targetLanguageName = this.getLanguageName(targetLang);
 
     const systemPrompt = buildTranslationSystemPrompt(
-      targetLanguageName, this.config.purpose ?? 'incoming', 'single', this.config.draftPrompt, this.config.draftPromptEnabled,
+      targetLanguageName, this.config.purpose ?? 'incoming', 'single', this.config.draftPrompt, this.config.draftPromptEnabled, this.config.incomingPrompt, this.config.incomingContext,
     );
 
     const messages: ChatMessage[] = [
@@ -322,6 +328,7 @@ export class OpenAICompatibleClient {
   async translateBatch(
     texts: string[], targetLang: string, _sourceLang?: string,
     groupIds?: readonly string[], signal?: AbortSignal,
+    onResult?: (index: number, translation: string) => void,
   ): Promise<string[]> {
     signal?.throwIfAborted();
     if (!texts.length) return [];
@@ -331,7 +338,9 @@ export class OpenAICompatibleClient {
       const results: string[] = [];
       for (const text of texts) {
         signal?.throwIfAborted();
-        results.push(await this.translate(text, targetLang, undefined, signal));
+        const result = await this.translate(text, targetLang, undefined, signal);
+        onResult?.(results.length, result);
+        results.push(result);
       }
       return results;
     }
@@ -362,32 +371,39 @@ export class OpenAICompatibleClient {
       charBudget - 2, 64, grouped ? groupIds : undefined);
     const systemPrompt = buildTranslationSystemPrompt(
       this.getLanguageName(targetLang), this.config.purpose ?? 'incoming',
-      grouped ? 'aligned-batch' : 'batch', this.config.draftPrompt, this.config.draftPromptEnabled,
+      grouped ? 'aligned-batch' : 'batch', this.config.draftPrompt, this.config.draftPromptEnabled, this.config.incomingPrompt, this.config.incomingContext && grouped,
     );
     const results = texts.map(() => '');
     for (const range of ranges) {
       signal?.throwIfAborted();
       const chunk = items.slice(range.start, range.end).map((item, id) => ({ ...item, id }));
-      let content: string;
+      const emitted = new Set<number>();
+      const accept = (content: string) => {
+        // An unfinished reasoning prefix is not translation data.
+        if (/^\s*<think>/.test(content) && !content.includes('</think>')) return;
+        for (const [id, translation] of parseIndexedTranslations(content, chunk.length)) {
+          if (emitted.has(id)) continue;
+          emitted.add(id);
+          results[range.start + id] = translation;
+          onResult?.(range.start + id, translation);
+        }
+      };
       try {
-        content = await this.requestCompletion([
+        const content = await this.requestCompletion([
           { role: 'system', content: systemPrompt },
           { role: 'user', content: JSON.stringify(chunk) },
-        ], 4000, undefined, signal);
+        ], 4000, undefined, signal, onResult ? accept : undefined);
+        accept(content);
       } catch (error) {
         signal?.throwIfAborted();
-        // Do not pay again for previously completed chunks, or continue
-        // issuing requests after a transport failure.
-        if (range.start === 0) throw error;
-        console.error('[OpenAI] Later translation chunk failed; retaining completed results:', error);
+        if (range.start === 0 && !emitted.size) throw error;
+        console.error('[OpenAI] Translation chunk failed; retaining completed results:', error);
         break;
       }
-      const parsed = parseIndexedTranslations(content, chunk.length);
-      for (const [id, translation] of parsed) results[range.start + id] = translation;
-      if (parsed.size !== chunk.length) {
+      if (emitted.size !== chunk.length) {
         // Missing IDs are left empty, not guessed or retried individually.
         // Callers retain the source and cache only usable results.
-        console.debug('[OpenAI] Incomplete aligned response:', parsed.size, '/', chunk.length);
+        console.debug('[OpenAI] Incomplete aligned response:', emitted.size, '/', chunk.length);
       }
     }
     return results;
@@ -401,6 +417,7 @@ export class OpenAICompatibleClient {
     maxTokens: number,
     plamo?: PlamoOptions,
     signal?: AbortSignal,
+    onContent?: (content: string) => void,
   ): Promise<string> {
     signal?.throwIfAborted();
     // Parsed per request so an invalid stored value surfaces as a translate error
@@ -437,8 +454,10 @@ export class OpenAICompatibleClient {
       url: `${this.config.baseUrl}/chat/completions`,
       apiKey: this.config.apiKey,
       body: { ...body, stream: true },
+      ...(onContent ? { reportProgress: true } : {}),
     };
-    const result = await (signal ? this.transport(request, signal) : this.transport(request));
+    const result = await (onContent ? this.transport(request, signal, onContent)
+      : signal ? this.transport(request, signal) : this.transport(request));
     signal?.throwIfAborted();
     const content = result.content.trim();
 

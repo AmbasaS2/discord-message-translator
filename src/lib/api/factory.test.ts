@@ -43,7 +43,7 @@ describe('createTranslationClient (openai)', () => {
     createTranslationClient(openaiSettings([preset(), second], 'p2'));
 
     expect(OpenAICompatibleClient).toHaveBeenCalledWith(
-      { apiKey: 'k2', baseUrl: 'https://example.com/v1', model: 'm2', extraBody: '{"a":1}' },
+      { apiKey: 'k2', baseUrl: 'https://example.com/v1', model: 'm2', extraBody: '{"a":1}', incomingPrompt: '', incomingContext: false },
       requestCompletionViaBackground,
     );
   });

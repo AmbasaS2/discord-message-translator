@@ -10,11 +10,12 @@ const HEARTBEAT_MS = 20_000;
 
 type CompletionPortMessage =
   | { type: 'ping' }
+  | { type: 'progress'; content: string }
   | { type: 'result'; result: CompletionResult }
   | { type: 'error'; message: string };
 
 /** Content-script transport: runs the request in the background service worker. */
-export function requestCompletionViaBackground(request: CompletionRequest, signal?: AbortSignal): Promise<CompletionResult> {
+export function requestCompletionViaBackground(request: CompletionRequest, signal?: AbortSignal, onContent?: (content: string) => void): Promise<CompletionResult> {
   if (signal?.aborted) return Promise.reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
   return new Promise((resolve, reject) => {
     const port = chrome.runtime.connect({ name: OPENAI_COMPLETION_PORT });
@@ -33,7 +34,8 @@ export function requestCompletionViaBackground(request: CompletionRequest, signa
     );
 
     port.onMessage.addListener((message: CompletionPortMessage) => {
-      if (message.type === 'ping') return;
+      if (message.type === 'ping' || settled) return;
+      if (message.type === 'progress') { onContent?.(message.content); return; }
       finish(() => {
         if (message.type === 'result') resolve(message.result);
         else reject(new Error(message.message));
@@ -66,7 +68,8 @@ export function serveCompletionRequests(): void {
       // (e.g. waiting for the first token).
       const heartbeat = setInterval(() => send({ type: 'ping' }), HEARTBEAT_MS);
       try {
-        send({ type: 'result', result: await fetchChatCompletion(request, controller.signal) });
+        send({ type: 'result', result: await fetchChatCompletion(request, controller.signal, request.reportProgress
+          ? content => send({ type: 'progress', content }) : undefined) });
       } catch (error) {
         send({ type: 'error', message: error instanceof Error ? error.message : String(error) });
       } finally {

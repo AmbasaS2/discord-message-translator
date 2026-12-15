@@ -9,7 +9,7 @@ import type { TranslationPurpose } from './translation-prompts';
 
 export interface TranslationClient {
   translate(text: string, targetLang: string, sourceLang?: string, signal?: AbortSignal): Promise<string>;
-  translateBatch(texts: string[], targetLang: string, sourceLang?: string, groupIds?: readonly string[], signal?: AbortSignal): Promise<string[]>;
+  translateBatch(texts: string[], targetLang: string, sourceLang?: string, groupIds?: readonly string[], signal?: AbortSignal, onResult?: (index: number, translation: string) => void): Promise<string[]>;
 }
 
 // Singleton instance for Chrome Built-in Translator (to reuse translator cache)
@@ -49,7 +49,8 @@ export function createTranslationClient(settings: Settings, purpose: Translation
         baseUrl: preset.baseUrl,
         model: preset.model,
         extraBody: preset.extraBody,
-        ...(purpose === 'draft' ? { purpose, draftPrompt: settings.draftTranslationPrompt, draftPromptEnabled: settings.draftPromptEnabled } : {}),
+        ...(purpose === 'draft' ? { purpose, draftPrompt: settings.draftTranslationPrompt, draftPromptEnabled: settings.draftPromptEnabled }
+          : { incomingPrompt: settings.incomingTranslationPrompt, incomingContext: settings.incomingContext }),
       }, requestCompletionViaBackground);
     }
 

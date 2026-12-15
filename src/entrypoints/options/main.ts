@@ -2,7 +2,7 @@ import type { AvailabilityStatus } from '@/lib/api/chrome-builtin';
 import { getSettings, updateSettings } from '@/lib/utils/settings';
 import { getActiveOpenaiPreset } from '@/lib/utils/openai-presets';
 import { populateAiConnections, updateAiProviderLabel, chooseExplicitDraftConnection } from '@/lib/ui/ai-connections';
-import { DEFAULT_DRAFT_TRANSLATION_PROMPT } from '@/lib/api/translation-prompts';
+import { DEFAULT_DRAFT_TRANSLATION_PROMPT, DEFAULT_INCOMING_TRANSLATION_PROMPT } from '@/lib/api/translation-prompts';
 import type { Settings } from '@/types/settings';
 import { createStorage } from '@/lib/cache/factory';
 import { populateLanguageSelect, setupPasswordToggle } from '@/lib/utils/dom-helpers';
@@ -33,6 +33,9 @@ const toggleDeeplApiKeyVisibility = document.getElementById('toggleDeeplApiKeyVi
 const chromeBuiltinSection = document.getElementById('chromeBuiltinSection') as HTMLDivElement;
 const incomingPreset = document.getElementById('incomingOpenaiPresetId') as HTMLSelectElement;
 const incomingField = document.getElementById('incomingConnectionField') as HTMLElement;
+const incomingPromptSection = document.getElementById('incomingPromptSection') as HTMLElement;
+const incomingPromptInput = document.getElementById('incomingTranslationPrompt') as HTMLTextAreaElement;
+const incomingContextToggle = document.getElementById('incomingContext') as HTMLInputElement;
 const draftEnabled = document.getElementById('draftEnabled') as HTMLInputElement;
 const draftTarget = document.getElementById('draftTargetLanguage') as HTMLSelectElement;
 const draftProvider = document.getElementById('draftProvider') as HTMLSelectElement;
@@ -65,6 +68,7 @@ applyI18n();
 function updateApiSectionVisibility(provider: string) {
   chromeBuiltinSection.classList.toggle('hidden', provider !== 'chrome-builtin');
   incomingField.hidden = provider !== 'openai';
+  incomingPromptSection.hidden = provider !== 'openai';
   draftField.hidden = draftProvider.value !== 'openai';
   if (!current) return;
   const fallback = getActiveOpenaiPreset(current);
@@ -160,6 +164,8 @@ async function loadSettings() {
   draftEnabled.checked = settings.draftEnabled;
   draftTarget.value = settings.draftTargetLanguage;
   draftProvider.value = settings.draftProvider;
+  incomingPromptInput.value = settings.incomingTranslationPrompt.trim() || DEFAULT_INCOMING_TRANSLATION_PROMPT;
+  incomingContextToggle.checked = settings.incomingContext;
   promptEnabled.checked = settings.draftPromptEnabled;
   promptInput.value = settings.draftTranslationPrompt.trim() || DEFAULT_DRAFT_TRANSLATION_PROMPT;
   refreshConnections(settings);
@@ -234,6 +240,19 @@ incomingPreset.addEventListener('change', () => {
   saveEngineChange({ activeOpenaiPresetId: incomingPreset.value || null });
   updateApiSectionVisibility(translationProviderSelect.value);
 });
+async function storeIncomingPrompt(value: string): Promise<void> {
+  try {
+    await updateSettings({ incomingTranslationPrompt: value === DEFAULT_INCOMING_TRANSLATION_PROMPT ? '' : value });
+    if (!value) incomingPromptInput.value = DEFAULT_INCOMING_TRANSLATION_PROMPT;
+    showToast(t('status_saved'));
+  } catch { showToast(t('status_saveFailed'), 'error'); }
+}
+document.getElementById('saveIncomingPrompt')!.addEventListener('click', () => { void storeIncomingPrompt(incomingPromptInput.value.trim()); });
+document.getElementById('resetIncomingPrompt')!.addEventListener('click', () => {
+  incomingPromptInput.value = DEFAULT_INCOMING_TRANSLATION_PROMPT;
+  void storeIncomingPrompt('');
+});
+incomingContextToggle.addEventListener('change', () => saveEngineChange({ incomingContext: incomingContextToggle.checked }));
 draftEnabled.addEventListener('change', () => saveEngineChange({ draftEnabled: draftEnabled.checked }));
 draftTarget.addEventListener('change', () => saveEngineChange({ draftTargetLanguage: draftTarget.value }));
 draftProvider.addEventListener('change', () => {

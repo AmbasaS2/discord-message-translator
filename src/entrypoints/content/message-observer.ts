@@ -1,7 +1,7 @@
 import { getSettings } from '@/lib/utils/settings';
 import { translateMessage, translateMessageBatch } from '@/lib/utils/translator';
 import { isDiscordMessage, createDiscordMessage, findTranslatableElements, findAllTranslatableElements, type TranslatableElement } from './message-utils';
-import { RequestQueue, debounce } from '@/lib/utils/async-control';
+import { RequestQueue } from '@/lib/utils/async-control';
 import { ChromeLanguageDetector } from '@/lib/api/chrome-language-detector';
 import { extractBlocks, assembleTranslation, type StructuredBlock } from '@/lib/utils/structure-preserving';
 import { shouldSkipText } from './language-skip';
@@ -22,7 +22,7 @@ function getTranslatableElementKey(item: TranslatableElement): string {
 
 // Configuration constants
 const MAX_CONCURRENT_REQUESTS = 3; // Limit concurrent translation API requests
-const DEBOUNCE_DELAY = 100; // Debounce delay in milliseconds for batch processing
+const COLLECT_WINDOW_MS = 50; // Bound the wait even during continuous scrolling.
 const BATCH_SIZE = 10; // Number of messages to translate in a single batch
 
 // Language detection constants
@@ -80,7 +80,7 @@ export class MessageTranslationObserver {
   private observedPath = location.pathname;
   private translationQueue: RequestQueue; // Request queue for rate limiting
   private pendingMessages = new Map<HTMLElement, string>();
-  private processPendingDebounced: () => void;
+  private pendingTimer: ReturnType<typeof setTimeout> | null = null;
 
   // Language detection state (not persisted - resets on page reload)
   private languageDetector: ChromeLanguageDetector | null = null;
@@ -88,11 +88,6 @@ export class MessageTranslationObserver {
   constructor() {
     // Initialize request queue with concurrency limit
     this.translationQueue = new RequestQueue(MAX_CONCURRENT_REQUESTS);
-
-    // Debounced batch processor
-    this.processPendingDebounced = debounce(() => {
-      this.processPendingMessages();
-    }, DEBOUNCE_DELAY);
 
     // Intersection Observer: Translate messages that enter the visible area
     this.intersectionObserver = new IntersectionObserver(
@@ -112,7 +107,7 @@ export class MessageTranslationObserver {
           }
         }
 
-        if (this.pendingMessages.size || this.surfaces.hasPending()) this.processPendingDebounced();
+        if (this.pendingMessages.size || this.surfaces.hasPending()) this.schedulePending();
       },
       {
         root: null, // Use viewport as root
@@ -188,6 +183,14 @@ export class MessageTranslationObserver {
       }
       if (removed) this.surfaces.cancelObsoleteRequest();
     });
+  }
+
+  private schedulePending(): void {
+    if (this.pendingTimer !== null || !this.active) return;
+    this.pendingTimer = setTimeout(() => {
+      this.pendingTimer = null;
+      void this.processPendingMessages();
+    }, COLLECT_WINDOW_MS);
   }
 
   private captureSource(parent: HTMLElement, element: HTMLElement): SourceState {
@@ -403,7 +406,7 @@ export class MessageTranslationObserver {
     const epoch = this.requestEpoch;
     const settings = await getSettings();
     if (!this.active || epoch !== this.requestEpoch) {
-      if (this.active && this.pendingMessages.size) this.processPendingDebounced();
+      if (this.active && this.pendingMessages.size) this.schedulePending();
       return;
     }
     if (!settings.autoTranslate) {
@@ -412,11 +415,11 @@ export class MessageTranslationObserver {
     }
 
     // Initialize language detector if skipTargetLanguage is enabled
-    if (settings.skipTargetLanguage) {
+    if (settings.skipTargetLanguage && settings.translationProvider !== 'chrome-builtin') {
       await this.initLanguageDetector();
     }
     if (!this.active || epoch !== this.requestEpoch) {
-      if (this.active && this.pendingMessages.size) this.processPendingDebounced();
+      if (this.active && this.pendingMessages.size) this.schedulePending();
       return;
     }
 
@@ -443,7 +446,12 @@ export class MessageTranslationObserver {
     const batch = settings.translationProvider === 'openai' ||
       filteredMessages.length >= BATCH_SIZE ||
       (filteredMessages.length > 1 && (remote || paired));
-    if (batch) this.enqueueJob(filteredMessages, settings, true);
+    if (batch) {
+      if (settings.translationProvider === 'openai' && settings.incomingContext) {
+        filteredMessages.sort(([a], [b]) => a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1);
+      }
+      this.enqueueJob(filteredMessages, settings, true);
+    }
     else for (const pair of filteredMessages) this.enqueueJob([pair], settings, false);
     this.scheduleSurfaceWork();
   }
@@ -457,7 +465,7 @@ export class MessageTranslationObserver {
     }).catch((error) => console.warn('[SurfaceTranslator] Translation failed:', error))
       .finally(() => {
         this.surfaceWorkScheduled = false;
-        if (this.active && this.surfaces.hasPending()) this.processPendingDebounced();
+        if (this.active && this.surfaces.hasPending()) this.schedulePending();
       });
   }
 
@@ -518,7 +526,7 @@ export class MessageTranslationObserver {
         }
 
         // Language detection: check if text is in target language
-        if (settings.skipTargetLanguage && this.languageDetector) {
+        if (settings.skipTargetLanguage && settings.translationProvider !== 'chrome-builtin' && this.languageDetector) {
           const shouldSkip = await shouldSkipText(
             this.languageDetector,
             text,
@@ -568,7 +576,7 @@ export class MessageTranslationObserver {
           continue;
         }
         if (plan.kind === 'simple') {
-          pushUnique(plan.contentId, plan.content);
+          pushUnique(plan.contentId, plan.content, settings.incomingContext ? plan.contentId : undefined);
         } else {
           plan.entries.forEach(({ id, block, send }) => {
             if (send) pushUnique(id, block.text, plan.groupId);
@@ -578,71 +586,89 @@ export class MessageTranslationObserver {
 
       signal.throwIfAborted();
       if (!uniqueContents.size) return;
-      const translations = await translateMessageBatch(
-        Array.from(uniqueContents.values()),
-        settings.targetLanguage, signal, settings,
-      );
-      signal.throwIfAborted();
-      this.cancelObsoleteJobs();
-      signal.throwIfAborted();
-
+      const results = new Map<string, string>();
+      const completed = new Set<string>();
+      const rendered = new Set<SimplePlan | StructuredPlan>();
       // Inject translations into all elements
       const translatedParents = new Set<HTMLElement>();
       const incompleteEmbeds = new Set<HTMLElement>();
 
-      for (const plan of plans) {
-        if (!this.active || !this.stateCurrent(plan.parent, plan.element, plan.state)) {
-          this.invalidateSource(plan.parent, plan.element, plan.state);
-          incompleteEmbeds.add(plan.parent);
-          continue;
-        }
-        if (plan.kind === 'simple') {
-          const translation = translations.get(plan.contentId);
-          if (!translation || translation === plan.content) {
-            if (settings.translationProvider === 'openai') {
-              this.markElement(plan.parent, plan.element, plan.state);
-              translatedParents.add(plan.parent);
-            } else if (plan.type === 'embed-section') incompleteEmbeds.add(plan.parent);
+      const renderReady = (final = false) => {
+        if (signal.aborted || !this.active) return;
+        for (const plan of plans) {
+          if (rendered.has(plan)) continue;
+          if (!final && (plan.kind === 'simple' ? !completed.has(plan.contentId)
+            : plan.entries.some(({ id, send }) => send && !completed.has(id)))) continue;
+          rendered.add(plan);
+          if (!this.active || !this.stateCurrent(plan.parent, plan.element, plan.state)) {
+            this.invalidateSource(plan.parent, plan.element, plan.state);
+            incompleteEmbeds.add(plan.parent);
             continue;
           }
-          if (plan.type === 'embed-section') {
-            this.injectTranslationToEmbedSection(plan.element, translation, settings.translationMode);
-          } else {
-            this.injectTranslationToElement(plan.element, translation, settings.translationMode);
-          }
-          this.markElement(plan.parent, plan.element, plan.state);
-          translatedParents.add(plan.parent);
-        } else {
-          const translatedBlocks = plan.entries.map((entry) => resolveBlock(entry, translations, true));
-          if (!translatedBlocks.some(({ block, translation }) => translation !== block.text)) {
-            if (settings.translationProvider === 'openai') {
-              this.markElement(plan.parent, plan.element, plan.state);
-              translatedParents.add(plan.parent);
-            } else if (plan.embed) incompleteEmbeds.add(plan.parent);
-            continue;
-          }
-          if (plan.bilingual) {
-            if (!this.active || !renderBilingualLayout(plan.element, plan.bilingual, translatedBlocks.map(({ translation, complete }) => complete ? translation : undefined))) {
-              if (settings.translationProvider === 'openai' && plan.element.isConnected &&
-                  plan.element.textContent === plan.bilingual.source) {
-                // A missing pair must not trigger another paid request while
-                // this same message remains mounted.
+          if (plan.kind === 'simple') {
+            const translation = results.get(plan.contentId);
+            if (!translation || translation === plan.content) {
+              if (settings.translationProvider === 'openai') {
                 this.markElement(plan.parent, plan.element, plan.state);
                 translatedParents.add(plan.parent);
-              } else incompleteEmbeds.add(plan.parent);
+              } else if (plan.type === 'embed-section') incompleteEmbeds.add(plan.parent);
               continue;
             }
+            if (plan.type === 'embed-section') {
+              this.injectTranslationToEmbedSection(plan.element, translation, settings.translationMode);
+            } else {
+              this.injectTranslationToElement(plan.element, translation, settings.translationMode);
+            }
+            this.markElement(plan.parent, plan.element, plan.state);
+            translatedParents.add(plan.parent);
           } else {
-            this.injectStructuredTranslationToElement(
-              plan.element,
-              translatedBlocks,
-              settings.translationMode
-            );
+            const translatedBlocks = plan.entries.map((entry) => resolveBlock(entry, results, true));
+            if (!translatedBlocks.some(({ block, translation }) => translation !== block.text)) {
+              if (settings.translationProvider === 'openai') {
+                this.markElement(plan.parent, plan.element, plan.state);
+                translatedParents.add(plan.parent);
+              } else if (plan.embed) incompleteEmbeds.add(plan.parent);
+              continue;
+            }
+            if (plan.bilingual) {
+              if (!this.active || !renderBilingualLayout(plan.element, plan.bilingual, translatedBlocks.map(({ translation, complete }) => complete ? translation : undefined))) {
+                if (settings.translationProvider === 'openai' && plan.element.isConnected &&
+                    plan.element.textContent === plan.bilingual.source) {
+                  // A missing pair must not trigger another paid request while
+                  // this same message remains mounted.
+                  this.markElement(plan.parent, plan.element, plan.state);
+                  translatedParents.add(plan.parent);
+                } else incompleteEmbeds.add(plan.parent);
+                continue;
+              }
+            } else {
+              this.injectStructuredTranslationToElement(
+                plan.element,
+                translatedBlocks,
+                settings.translationMode
+              );
+            }
+            this.markElement(plan.parent, plan.element, plan.state);
+            translatedParents.add(plan.parent);
           }
-          this.markElement(plan.parent, plan.element, plan.state);
-          translatedParents.add(plan.parent);
         }
-      }
+      };
+
+      const translations = await translateMessageBatch(
+        Array.from(uniqueContents.values()),
+        settings.targetLanguage, signal, settings, (id, value) => {
+          this.cancelObsoleteJobs();
+          if (signal.aborted) return;
+          completed.add(id);
+          if (value !== null) results.set(id, value);
+          renderReady();
+        },
+      );
+      signal.throwIfAborted();
+      this.cancelObsoleteJobs();
+      signal.throwIfAborted();
+      for (const [id, value] of translations) results.set(id, value);
+      renderReady(true);
 
       // Mark parent messages as translated
       for (const container of translatedParents) {
@@ -781,7 +807,7 @@ export class MessageTranslationObserver {
       }
 
       // Language detection: check if text is in target language
-      if (settings.skipTargetLanguage && this.languageDetector) {
+      if (settings.skipTargetLanguage && settings.translationProvider !== 'chrome-builtin' && this.languageDetector) {
         const shouldSkip = await shouldSkipText(
           this.languageDetector,
           text,
@@ -1011,6 +1037,8 @@ export class MessageTranslationObserver {
     this.intersectionObserver.disconnect();
     this.mutationObserver.disconnect();
     this.pendingMessages.clear();
+    if (this.pendingTimer !== null) clearTimeout(this.pendingTimer);
+    this.pendingTimer = null;
     this.translationQueue.clear();
 
     // Reset language detection state

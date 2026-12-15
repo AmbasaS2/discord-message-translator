@@ -32,6 +32,26 @@ describe('OpenAICompatibleClient', () => {
     });
   });
 
+  it('reports complete streamed items before the final batch, ignoring incomplete objects', async () => {
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    const progress = vi.fn();
+    const transport: CompletionTransport = async (_request, _signal, partial) => {
+      partial?.('[{"id":0,"text":"첫째"}');
+      partial?.('[{"id":0,"text":"첫째"},{"id":1,"text":"둘');
+      await pending;
+      return { content: '[{"id":0,"text":"첫째"},{"id":1,"text":"둘째"}]', reasoning: '', finishReason: 'stop' };
+    };
+    const streaming = new OpenAICompatibleClient({ apiKey, baseUrl, model }, transport);
+    const translation = streaming.translateBatch(['First', 'Second'], 'ko', undefined, undefined, undefined, progress);
+    try {
+      await vi.waitFor(() => expect(progress).toHaveBeenCalledWith(0, '첫째'));
+      expect(progress).toHaveBeenCalledTimes(1);
+    } finally { release(); }
+    expect(await translation).toEqual(['첫째', '둘째']);
+    expect(progress.mock.calls).toEqual([[0, '첫째'], [1, '둘째']]);
+  });
+
   describe('translate', () => {
     it('should translate text successfully', async () => {
       const mockResponse = {

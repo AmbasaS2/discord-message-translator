@@ -50,6 +50,35 @@ describe('ChromeBuiltinTranslator.translateBatch', () => {
     vi.unstubAllGlobals();
   });
 
+  it('publishes faster messages before a slow message completes, with a global limit of three', async () => {
+    let release!: () => void;
+    const slow = new Promise<void>(resolve => { release = resolve; });
+    let active = 0;
+    let peak = 0;
+    stubTranslator({ createImpl: async () => ({
+      translate: async (text) => {
+        active++;
+        peak = Math.max(peak, active);
+        if (text === 'slow') await slow;
+        else await new Promise(resolve => setTimeout(resolve, 5));
+        active--;
+        return 'translated:' + text;
+      },
+    }) });
+    const client = new ChromeBuiltinTranslator();
+    const progress = vi.fn();
+    const a = client.translateBatch(['slow', 'fast', 'third'], 'ko', 'en', undefined, undefined, progress);
+    const b = client.translateBatch(['fourth', 'fifth', 'sixth'], 'ko', 'en');
+    try {
+      await vi.waitFor(() => expect(progress).toHaveBeenCalledWith(1, 'translated:fast'));
+      expect(progress).not.toHaveBeenCalledWith(0, 'translated:slow');
+      expect(peak).toBe(3);
+    } finally { release(); }
+    expect(await a).toEqual(['translated:slow', 'translated:fast', 'translated:third']);
+    expect(await b).toHaveLength(3);
+    expect(peak).toBe(3);
+  });
+
   it('detects the source per text, skips same-language text, and preserves order', async () => {
     stubLanguageDetector((text) => {
       if (text === 'hello') return { detectedLanguage: 'en', confidence: 0.9 };

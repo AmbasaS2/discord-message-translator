@@ -421,5 +421,17 @@
   },
   "basa_bilingualHint": {
     "message": "すべての表示方式で検証済みの翻訳キャッシュを共有します。既存のメッセージに適用するには Discord を再読み込みしてください。"
+  },
+  "basa_incomingPrompt": {
+    "message": "受信AI翻訳プロンプト"
+  },
+  "basa_incomingPromptHint": {
+    "message": "会話の文体を編集するか、既定値に戻します。意味の保持、原文の安全性、翻訳単位の対応は常に適用されます。"
+  },
+  "basa_incomingContext": {
+    "message": "周辺の会話を参照"
+  },
+  "basa_incomingContextHint": {
+    "message": "同じAIリクエストに含まれるメッセージを口調や用語の参考にします。追加の会話履歴は送信しません。一部の翻訳専用モデルはプロンプトに対応していません。"
   }
 }

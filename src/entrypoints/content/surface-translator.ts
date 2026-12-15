@@ -1,5 +1,6 @@
 import { createTranslationClient } from '@/lib/api/factory';
 import type { Settings } from '@/types/settings';
+import { incomingCacheScope } from '@/lib/utils/cache-scope';
 import { validateTranslation } from '@/lib/utils/translation-validation';
 
 const NAV = '#channels [class*="name_"], [data-list-item-id^="channels___"] [class*="name_"], [data-list-id*="channels"] [class*="name_"]';
@@ -145,12 +146,14 @@ export class SurfaceTranslator {
   async process(settings: Settings): Promise<void> {
     if (!settings.autoTranslate || !this.settings) { this.pending.clear(); return; }
     const epoch = this.epoch;
+    const scope = await incomingCacheScope(settings);
+    if (epoch !== this.epoch) return;
     const work: Array<{ element: HTMLElement; state: SurfaceState; text: string; key: string }> = [];
     for (const [element, state] of this.pending) {
       this.pending.delete(element);
       if (!element.isConnected || this.states.get(element) !== state || surfaceText(element) !== state.source) continue;
       const text = state.kind === 'nav' ? state.source.replace(/(?<=\p{L})-(?=\p{L})/gu, ' ') : state.source;
-      const key = JSON.stringify([settings.translationProvider, settings.activeOpenaiPresetId, settings.targetLanguage, text]);
+      const key = JSON.stringify([scope, settings.targetLanguage, text]);
       work.push({ element, state, text, key });
       if (work.length >= BATCH_SIZE) break;
     }

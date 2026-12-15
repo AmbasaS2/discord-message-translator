@@ -1,6 +1,8 @@
 import { MessageTranslationObserver } from './message-observer';
 import { DraftTranslator } from './draft-translator';
 import { getSettings } from '@/lib/utils/settings';
+import { findAllTranslatableElements } from './message-utils';
+import { clearTranslationView } from '@/lib/utils/bilingual-units';
 import './basa-content.css';
 
 export default defineContentScript({
@@ -34,27 +36,36 @@ export default defineContentScript({
       void initializeIfEnabled();
     }
 
-    // Handle settings changes
+    function clearMessageViews() {
+      const containers = document.querySelectorAll<HTMLElement>('[id^="chat-messages-"], [id^="message-content-"]');
+      const roots = new Set<HTMLElement>();
+      for (const container of containers) {
+        if (container.id.startsWith('message-content-') && container.closest('[id^="chat-messages-"]')) continue;
+        for (const item of findAllTranslatableElements(container)) roots.add(item.element);
+      }
+      for (const root of roots) {
+        if (root.querySelector('.discord-translator-translation, .basa-bilingual-preview')) clearTranslationView(root);
+      }
+    }
+
+    // Engine/prompt changes must remove already-rendered results as well as
+    // cancel pending work; otherwise switching to AI still displays Chrome text.
     chrome.storage.onChanged.addListener((changes, area) => {
-      if (area === 'local' && changes.draftEnabled) {
-        void draft.configure();
-      }
-      if (area === 'local' && !changes.autoTranslate && [
-        'translateNavigation', 'translateForum', 'translateSearch',
+      if (area !== 'local') return;
+      if (changes.draftEnabled) void draft.configure();
+      const requestChanged = [
         'targetLanguage', 'translationProvider', 'activeOpenaiPresetId', 'openaiPresets',
-        'apiKeys', 'skipTargetLanguage'
-      ].some((key) => key in changes)) {
-        if (['targetLanguage', 'translationProvider', 'activeOpenaiPresetId', 'openaiPresets', 'apiKeys', 'skipTargetLanguage']
-          .some(key => key in changes)) observer?.cancelOutstanding();
-        void observer?.refreshSurfaceSettings();
-      }
-      if (area === 'local' && changes.autoTranslate) {
+        'apiKeys', 'skipTargetLanguage', 'incomingTranslationPrompt', 'incomingContext',
+        'translationMode', 'bilingualGranularity'
+      ].some(key => key in changes);
+      if (requestChanged || changes.autoTranslate) {
         observerRevision++;
-        if (changes.autoTranslate.newValue) {
-          initializeObserver();
-        } else {
-          observer?.stop();
-        }
+        observer?.stop();
+        observer = null;
+        clearMessageViews();
+        void initializeIfEnabled();
+      } else if (['translateNavigation', 'translateForum', 'translateSearch'].some(key => key in changes)) {
+        void observer?.refreshSurfaceSettings();
       }
     });
 

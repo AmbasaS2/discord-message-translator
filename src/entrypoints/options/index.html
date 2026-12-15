@@ -80,6 +80,22 @@
           <label class="label" for="incomingOpenaiPresetId"><span class="text-sm" data-i18n="basa_connectionModel">AI connection / model</span></label>
           <select id="incomingOpenaiPresetId" class="select select-sm w-full"></select>
         </div>
+        <details class="basa-connection-details" id="incomingPromptSection" hidden>
+          <summary class="text-sm font-medium" data-i18n="basa_incomingPrompt">Incoming AI translation prompt</summary>
+          <div class="space-y-2 pt-2">
+            <p class="text-xs text-base-content/60" data-i18n="basa_incomingPromptHint">Edit the conversation style or restore the default. Meaning, source safety and output alignment remain mandatory.</p>
+            <textarea id="incomingTranslationPrompt" class="textarea textarea-sm w-full" rows="9" spellcheck="false" aria-label="Incoming AI translation prompt"></textarea>
+            <div class="flex justify-end gap-2">
+              <button type="button" id="resetIncomingPrompt" class="btn btn-sm btn-ghost" data-i18n="basa_resetPrompt">Reset to default</button>
+              <button type="button" id="saveIncomingPrompt" class="btn btn-sm btn-primary" data-i18n="options_save">Save</button>
+            </div>
+            <label class="flex items-center justify-between gap-2">
+              <span class="text-sm" data-i18n="basa_incomingContext">Use nearby chat context</span>
+              <input type="checkbox" id="incomingContext" class="toggle toggle-primary toggle-sm" />
+            </label>
+            <p class="text-xs text-base-content/60" data-i18n="basa_incomingContextHint">Use other messages already included in the same AI request as tone and terminology references. No extra chat history is sent. Specialized translation models may not support prompts.</p>
+          </div>
+        </details>
         <p class="text-xs text-base-content/60" data-i18n="basa_incomingExternalHint">External engines receive visible messages and may incur charges.</p>
         <!-- Chrome Built-in message -->
         <div id="chromeBuiltinSection" class="hidden">

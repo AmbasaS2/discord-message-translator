@@ -490,5 +490,17 @@
   },
   "basa_bilingualHint": {
     "message": "All display modes share verified translation results. Refresh Discord to apply to existing messages."
+  },
+  "basa_incomingPrompt": {
+    "message": "Incoming AI translation prompt"
+  },
+  "basa_incomingPromptHint": {
+    "message": "Edit the conversation style or restore the default. Meaning, source safety and output alignment remain mandatory."
+  },
+  "basa_incomingContext": {
+    "message": "Use nearby chat context"
+  },
+  "basa_incomingContextHint": {
+    "message": "Use other messages already included in the same AI request as tone and terminology references. No extra chat history is sent. Specialized translation models may not support prompts."
   }
 }
