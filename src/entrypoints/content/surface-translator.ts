@@ -4,19 +4,29 @@ import { incomingCacheScope } from '@/lib/utils/cache-scope';
 import { validateTranslation } from '@/lib/utils/translation-validation';
 
 const NAV = '#channels [class*="name_"], [data-list-item-id^="channels___"] [class*="name_"], [data-list-id*="channels"] [class*="name_"]';
-const FORUM = '[class*="mainCard"] h3, [class*="mainCard"] [class*="postTitleText"], [class*="mainCard"] [class*="postBody"], [class*="mainCard"] [class*="threadTitle"], [class*="titleWrapper"] h1, section[class*="title"][class*="container"] [class*="topic"]';
+const FORUM_TITLE = '[class*="mainCard"] h3, [class*="mainCard"] [class*="postTitleText"], [class*="mainCard"] [class*="threadTitle"]';
+const FORUM_BODY = '[class*="mainCard"] [class*="postBody"] [class*="messageContent"], [class*="mainCard"] [class*="postBody"] [class*="markup"], [class*="mainCard"] [class*="contentPreview"] [class*="messageContent"], [class*="mainCard"] [class*="contentPreview"] [class*="markup"], [class*="mainCard"] [class*="postBody"]';
+const FORUM_TAG = '[class*="tagPill"] [class*="tagLabel"], [class*="tagPill"] [class*="tagText"], [class*="tagPill"] [class*="tagName"], [class*="tagPill"] span, [class*="tagPill"], [class*="mainCard"] [class*="tags"] [class*="pill_"] span, [class*="mainCard"] [class*="tags"] [class*="pill_"]';
+const HEADER = '[class*="titleWrapper"] h1, [class*="titleWrapper"] h1 span, [class*="titleWrapper"] [class*="channelName"], section[class*="title"][class*="container"] [class*="topic"]';
 const SEARCH = '[class*="searchResult"] [id^="message-content-"], [class*="searchResult"] [class*="messageContent"]';
 const MARK = 'data-basa-surface';
 const TRANSLATION = 'data-basa-translation';
-const MAX_PENDING = 64;
 const BATCH_SIZE = 6;
 const CACHE_LIMIT = 256;
+const HIDDEN = '[hidden], [class*="hiddenVisually"], [class*="visuallyHidden"], [class*="srOnly"]';
+const MIXED_CONTENT = 'a, button, input, textarea, select, [role="button"], [role="link"], [role="checkbox"], [role="menuitem"], img, svg, video, audio, canvas, iframe, pre, code, [class*="tagPill"], [class*="tagContainer"], [class*="tagsContainer"], [class*="tags_"], [class*="tagList"], [class*="pill_"], [class*="reaction"], [class*="footer"], [class*="attachment"], [contenteditable="true"]';
+const BLOCK = 'p, div, li, h1, h2, h3, h4, h5, h6, br, blockquote';
 
-type SurfaceKind = 'nav' | 'forum' | 'search';
-interface SurfaceState { source: string; kind: SurfaceKind }
+type SurfaceKind = 'nav' | 'forum-title' | 'forum-body' | 'tag' | 'header' | 'search';
+type SurfaceStatus = 'waiting' | 'pending' | 'running' | 'done' | 'failed';
+interface SurfaceState { source: string; kind: SurfaceKind; status: SurfaceStatus }
 
 export function isSearchSurface(element: Element): boolean {
   return element.closest('[class*="searchResult"]') !== null;
+}
+
+export function isCompactPreview(element: Element): boolean {
+  return isSearchSurface(element) || element.closest('[class*="mainCard"]') !== null;
 }
 
 function isOwnContent(element: Element): boolean {
@@ -24,7 +34,24 @@ function isOwnContent(element: Element): boolean {
 }
 
 export function surfaceText(element: HTMLElement): string {
-  return (element.textContent ?? '').replace(/\s+/g, ' ').trim();
+  const clone = element.cloneNode(true) as HTMLElement;
+  clone.querySelectorAll(HIDDEN).forEach(node => node.remove());
+  clone.querySelectorAll(BLOCK).forEach(node => {
+    if (node.tagName === 'BR') node.replaceWith(' ');
+    else node.append(' ');
+  });
+  return (clone.textContent ?? '').replace(/\s+/g, ' ').trim();
+}
+
+/** Only the text region can be obscured; controls, media and rich links must remain visible. */
+export function canUseCompactText(element: HTMLElement): boolean {
+  if (element.matches(HIDDEN) || element.closest(HIDDEN) || element.isContentEditable) return false;
+  return !Array.from(element.querySelectorAll(MIXED_CONTENT)).some(node => !node.closest(HIDDEN));
+}
+
+export function setCompactAnchor(element: HTMLElement): void {
+  const position = getComputedStyle(element).position;
+  if (!position || position === 'static') element.setAttribute('data-basa-anchor', '');
 }
 
 function shouldTranslate(source: string, language: string): boolean {
@@ -51,7 +78,8 @@ export class SurfaceTranslator {
     if (!settings.autoTranslate) return;
     this.selector = [
       settings.translateNavigation ? NAV : '',
-      settings.translateForum ? FORUM : '',
+      settings.translateForum ? [FORUM_TITLE, FORUM_BODY, FORUM_TAG].join(', ') : '',
+      settings.translateForum || settings.translateNavigation ? HEADER : '',
       settings.translateSearch ? SEARCH : '',
     ].filter(Boolean).join(', ');
     if (this.selector && document.body) this.scan(document.body);
@@ -60,39 +88,69 @@ export class SurfaceTranslator {
   private kind(element: HTMLElement): SurfaceKind | null {
     if (this.settings?.translateSearch && element.matches(SEARCH)) return 'search';
     if (this.settings?.translateNavigation && element.matches(NAV)) return 'nav';
-    if (this.settings?.translateForum && element.matches(FORUM)) return 'forum';
+    if (this.settings?.translateForum && element.matches(FORUM_TAG)) return 'tag';
+    if (this.settings?.translateForum && element.matches(FORUM_TITLE)) return 'forum-title';
+    if (this.settings?.translateForum && element.matches(FORUM_BODY)) return 'forum-body';
+    if ((this.settings?.translateForum || this.settings?.translateNavigation) && element.matches(HEADER)) return 'header';
     return null;
   }
 
   scan(root: Element): void {
     if (!this.selector || !root.isConnected || isOwnContent(root)) return;
-    if (root.closest('[id^="chat-messages-"]') && !isSearchSurface(root)) return;
+    if (root.closest('[id^="chat-messages-"]') && !isCompactPreview(root)) return;
     if (root instanceof HTMLElement && root.matches(this.selector)) this.register(root);
     if (root.childElementCount) root.querySelectorAll<HTMLElement>(this.selector).forEach((element) => this.register(element));
   }
 
   refreshParent(root: Element): void {
     if (!this.selector || isOwnContent(root)) return;
-    const parent = root.closest<HTMLElement>(this.selector);
-    if (parent) this.register(parent);
+    let parent = root.closest<HTMLElement>(this.selector);
+    while (parent) {
+      this.register(parent);
+      parent = parent.parentElement?.closest<HTMLElement>(this.selector) ?? null;
+    }
   }
 
   private register(element: HTMLElement): void {
     if (!element.isConnected || isOwnContent(element) || !this.settings || !this.selector) return;
-    // Prefer the innermost matching label so nested title wrappers are not translated twice.
-    if (element.childElementCount && element.querySelector(this.selector)) return;
+    const settings = this.settings;
     const kind = this.kind(element);
     if (!kind) return;
-    const source = surfaceText(element);
     const previous = this.states.get(element);
+    // A parent spanning several labels (especially forum tags/footers) would
+    // mask unrelated UI. Only register an isolated text region.
+    if (!canUseCompactText(element) || Array.from(element.querySelectorAll<HTMLElement>(this.selector)).some(child =>
+      canUseCompactText(child) && shouldTranslate(surfaceText(child), settings.targetLanguage))) {
+      if (previous) this.release(element);
+      return;
+    }
+    const source = surfaceText(element);
     if (previous?.source === source && previous.kind === kind) return;
     if (previous) this.release(element);
-    if (!source || source.length > (kind === 'nav' ? 120 : 1600) ||
-        !shouldTranslate(source, this.settings.targetLanguage)) return;
-    const state = { source, kind };
+    const compact = kind !== 'forum-body' && kind !== 'search';
+    if (!source || source.length > (compact ? 240 : 1600) ||
+        !shouldTranslate(source, settings.targetLanguage)) return;
+    const state: SurfaceState = { source, kind, status: 'waiting' };
     this.states.set(element, state);
     element.setAttribute(MARK, kind);
     this.intersection.observe(element);
+  }
+
+  /** Re-arm incomplete previews on client-side navigation, without clearing useful cache. */
+  refreshRoute(): void {
+    this.epoch++;
+    this.activeRequest?.controller.abort();
+    this.pending.clear();
+    if (!this.selector || !document.body) return;
+    this.scan(document.body);
+    document.querySelectorAll<HTMLElement>('[data-basa-surface]').forEach(element => {
+      const state = this.states.get(element);
+      if (!state || state.status === 'done') return;
+      // Running work will be ignored by the aborted request and can be queued again.
+      state.status = 'waiting';
+      this.intersection.unobserve(element);
+      this.intersection.observe(element);
+    });
   }
 
   handleIntersection(entry: IntersectionObserverEntry): boolean {
@@ -104,7 +162,8 @@ export class SurfaceTranslator {
       this.release(element);
       return true;
     }
-    if (entry.isIntersecting && this.pending.size < MAX_PENDING) {
+    if (entry.isIntersecting && state.status === 'waiting') {
+      state.status = 'pending';
       this.intersection.unobserve(element);
       this.pending.set(element, state);
     }
@@ -129,6 +188,7 @@ export class SurfaceTranslator {
     this.states.delete(element);
     element.removeAttribute(MARK);
     element.removeAttribute(TRANSLATION);
+    element.removeAttribute('data-basa-anchor');
     element.removeAttribute('data-basa-label-mode');
     element.removeAttribute('data-basa-original');
     this.cancelObsoleteRequest();
@@ -151,7 +211,12 @@ export class SurfaceTranslator {
     const work: Array<{ element: HTMLElement; state: SurfaceState; text: string; key: string }> = [];
     for (const [element, state] of this.pending) {
       this.pending.delete(element);
-      if (!element.isConnected || this.states.get(element) !== state || surfaceText(element) !== state.source) continue;
+      if (!element.isConnected || this.states.get(element) !== state) continue;
+      if (surfaceText(element) !== state.source || !canUseCompactText(element)) {
+        this.register(element);
+        continue;
+      }
+      state.status = 'running';
       const text = state.kind === 'nav' ? state.source.replace(/(?<=\p{L})-(?=\p{L})/gu, ' ') : state.source;
       const key = JSON.stringify([scope, settings.targetLanguage, text]);
       work.push({ element, state, text, key });
@@ -181,6 +246,7 @@ export class SurfaceTranslator {
         translated = await client.translateBatch(entries.map(([, text]) => text), settings.targetLanguage, undefined, undefined, controller.signal);
       } catch (error) {
         if (controller.signal.aborted) return;
+        for (const item of work) if (this.states.get(item.element) === item.state && item.state.status === 'running') item.state.status = 'failed';
         throw error;
       } finally {
         if (this.activeRequest === request) this.activeRequest = null;
@@ -196,15 +262,13 @@ export class SurfaceTranslator {
     if (epoch !== this.epoch) return;
     for (const item of work) {
       const translation = results.get(item.key);
-      if (!translation || translation === item.text || translation === item.state.source ||
-          !item.element.isConnected || this.states.get(item.element) !== item.state ||
-          surfaceText(item.element) !== item.state.source) continue;
-      // Pseudo-elements display the translation without modifying React-owned children.
+      if (!item.element.isConnected || this.states.get(item.element) !== item.state ||
+          surfaceText(item.element) !== item.state.source || !canUseCompactText(item.element)) continue;
+      item.state.status = translation ? 'done' : 'failed';
+      if (!translation || translation === item.text || translation === item.state.source) continue;
+      setCompactAnchor(item.element);
+      // Absolute text overlays use the existing box instead of increasing its height.
       item.element.setAttribute(TRANSLATION, translation);
-      if (item.state.kind === 'nav' && item.element.children.length === 0) {
-        item.element.setAttribute('data-basa-original', item.state.source);
-        item.element.setAttribute('data-basa-label-mode', 'nav');
-      }
     }
   }
 

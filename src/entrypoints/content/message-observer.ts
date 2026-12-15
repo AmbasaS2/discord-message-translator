@@ -6,7 +6,7 @@ import { ChromeLanguageDetector } from '@/lib/api/chrome-language-detector';
 import { extractBlocks, assembleTranslation, type StructuredBlock } from '@/lib/utils/structure-preserving';
 import { shouldSkipText } from './language-skip';
 import { BILINGUAL_PREVIEW_CLASS, collectBilingualLayout, renderBilingualLayout, bilingualUnitId, clearTranslationView, readOriginalSource, type BilingualLayout } from '@/lib/utils/bilingual-units';
-import { SurfaceTranslator, isSearchSurface } from './surface-translator';
+import { SurfaceTranslator, isCompactPreview, canUseCompactText } from './surface-translator';
 
 /**
  * Generate a unique key for TranslatableElement
@@ -31,6 +31,8 @@ const LANGUAGE_DETECTION_MIN_CONFIDENCE = 0.7; // Minimum confidence for languag
 const SOURCE_REGION = '[id^="message-content-"], [id^="message-accessories-"], [id^="message-reply-context-"]';
 const OWN_UI = `.discord-translator-translation, .${BILINGUAL_PREVIEW_CLASS}, .basa-draft-tools, .basa-draft-feedback`;
 const VIEW_SELECTOR = '.discord-translator-translation';
+const MESSAGE_ROOT = '[id^="chat-messages-"], [id^="message-content-"]';
+const routeKey = () => location.pathname + location.search;
 
 interface SourceState { source: string; views: HTMLElement[] }
 interface TranslationJob {
@@ -77,7 +79,8 @@ export class MessageTranslationObserver {
   private reobserveAfterJob = new WeakSet<HTMLElement>();
   private jobs = new Set<TranslationJob>();
   private requestEpoch = 0;
-  private observedPath = location.pathname;
+  private observedPath = routeKey();
+  private readonly navigation = (window as Window & { navigation?: EventTarget }).navigation;
   private translationQueue: RequestQueue; // Request queue for rate limiting
   private pendingMessages = new Map<HTMLElement, string>();
   private pendingTimer: ReturnType<typeof setTimeout> | null = null;
@@ -92,6 +95,7 @@ export class MessageTranslationObserver {
     // Intersection Observer: Translate messages that enter the visible area
     this.intersectionObserver = new IntersectionObserver(
       (entries) => {
+        this.synchronizeRoute();
         for (const entry of entries) {
           if (this.surfaces.handleIntersection(entry)) continue;
           const element = entry.target as HTMLElement;
@@ -118,9 +122,9 @@ export class MessageTranslationObserver {
 
     this.surfaces = new SurfaceTranslator(this.intersectionObserver);
 
-    // Reuse the existing observer for source edits. Character-data changes
-    // outside message bodies / registered surfaces need no processing.
+    // Reuse the same observer for source edits and newly eligible compact labels.
     this.mutationObserver = new MutationObserver((mutations) => {
+      this.synchronizeRoute();
       const dirty = new Map<HTMLElement, boolean>();
       const markDirty = (container: HTMLElement, possibleNewSource = false) => {
         dirty.set(container, Boolean(dirty.get(container)) || possibleNewSource);
@@ -129,14 +133,17 @@ export class MessageTranslationObserver {
       for (const mutation of mutations) {
         const target = mutation.target instanceof Element ? mutation.target : mutation.target.parentElement;
         if (!target || target.closest(OWN_UI)) continue;
-        if (mutation.type === 'characterData' && !target.closest(SOURCE_REGION + ', [data-basa-surface]')) continue;
-        const search = isSearchSurface(target);
+        if (mutation.type === 'characterData' && !target.closest(SOURCE_REGION + ', [data-basa-surface]')) {
+          this.surfaces.refreshParent(target);
+          continue;
+        }
+        const search = isCompactPreview(target);
         const container = search ? null :
           (target.closest<HTMLElement>('[id^="chat-messages-"]') ?? target.closest<HTMLElement>('[id^="message-content-"]'));
         const ordinaryChat = Boolean(container || (!search && target.closest(SOURCE_REGION)));
         if (mutation.type === 'characterData') {
           if (container && this.sourceStates.has(container) && target.closest(SOURCE_REGION)) markDirty(container);
-          else if (!ordinaryChat && target.closest('[data-basa-surface]')) this.surfaces.refreshParent(target);
+          else if (!ordinaryChat) this.surfaces.refreshParent(target);
           continue;
         }
         const added = Array.from(mutation.addedNodes);
@@ -155,13 +162,16 @@ export class MessageTranslationObserver {
           continue;
         }
         for (const node of deleted) {
-          if (node instanceof Element && !ordinaryChat && !node.isConnected) this.surfaces.releaseSubtree(node);
+          if (node instanceof Element && !node.isConnected) {
+            this.surfaces.releaseSubtree(node);
+            this.releaseRemovedMessages(node);
+          }
         }
         if (!ordinaryChat) this.surfaces.refreshParent(target);
         for (const node of added) {
           if (!(node instanceof HTMLElement) || node.closest(OWN_UI)) continue;
           if (!ordinaryChat) this.surfaces.scan(node);
-          if (isSearchSurface(node)) continue;
+          if (isCompactPreview(node)) continue;
           if (node.id?.startsWith('chat-messages-')) {
             this.observeMessage(node);
             continue;
@@ -170,19 +180,67 @@ export class MessageTranslationObserver {
             if (container) this.observeMessage(container);
             continue;
           }
-          const messageContainers = node.querySelectorAll<HTMLElement>('[id^="chat-messages-"]');
-          messageContainers.forEach(message => this.observeMessage(message));
-          if (!messageContainers.length && isDiscordMessage(node)) this.observeMessage(node);
+          this.scanMessages(node);
         }
       }
-      for (const [container, possibleNewSource] of dirty) this.reconcileMessage(container, possibleNewSource);
-      if (this.jobs.size) {
-        const path = location.pathname;
-        if (removed || path !== this.observedPath) this.cancelObsoleteJobs();
-        this.observedPath = path;
+      for (const [container, possibleNewSource] of dirty) {
+        this.observeMessage(container);
+        this.reconcileMessage(container, possibleNewSource);
       }
+      if (removed) this.cancelObsoleteJobs();
       if (removed) this.surfaces.cancelObsoleteRequest();
     });
+  }
+
+  private readonly synchronizeRoute = (): void => {
+    if (!this.active || routeKey() === this.observedPath) return;
+    this.observedPath = routeKey();
+    this.requestEpoch++;
+    this.pendingMessages.clear();
+    for (const job of this.jobs) {
+      for (const [element] of job.messages) {
+        if (element.isConnected && !this.translatedMessages.has(element)) this.reobserveAfterJob.add(element);
+      }
+    }
+    this.cancelObsoleteJobs();
+    // React may keep visible DOM mounted across a channel/forum navigation.
+    // Re-arm incomplete items even when no new intersection is reported.
+    this.scanMessages(document.body, true);
+    this.surfaces.refreshRoute();
+  };
+
+  private scanMessages(root: Element, rearm = false): void {
+    const candidates = new Set<HTMLElement>();
+    const add = (element: HTMLElement) => {
+      if (isCompactPreview(element)) return;
+      candidates.add(element.closest<HTMLElement>('[id^="chat-messages-"]') ?? element);
+    };
+    if (root instanceof HTMLElement && root.matches(MESSAGE_ROOT)) add(root);
+    root.querySelectorAll<HTMLElement>(MESSAGE_ROOT).forEach(add);
+    if (!candidates.size && root instanceof HTMLElement && root.matches('[class*="message-"]') &&
+        isDiscordMessage(root) && !isCompactPreview(root)) add(root);
+    for (const candidate of candidates) {
+      const known = this.observedMessages.has(candidate);
+      this.observeMessage(candidate);
+      if (rearm && known) {
+        this.reconcileMessage(candidate, true);
+        if (!this.translatedMessages.has(candidate)) {
+          if (this.inFlightMessages.has(candidate)) this.reobserveAfterJob.add(candidate);
+          else this.reobserve(candidate);
+        }
+      }
+    }
+  }
+
+  private releaseRemovedMessages(root: Element): void {
+    const release = (element: HTMLElement) => {
+      if (element.isConnected || !this.observedMessages.has(element)) return;
+      this.intersectionObserver.unobserve(element);
+      this.observedMessages.delete(element);
+      this.pendingMessages.delete(element);
+    };
+    if (root instanceof HTMLElement) release(root);
+    root.querySelectorAll<HTMLElement>(MESSAGE_ROOT).forEach(release);
   }
 
   private schedulePending(): void {
@@ -264,10 +322,15 @@ export class MessageTranslationObserver {
   }
 
   private cancelObsoleteJobs(): void {
-    const path = location.pathname;
+    const path = routeKey();
     for (const job of this.jobs) {
       if (job.controller.signal.aborted) continue;
-      if (job.path !== path || !job.messages.some(([element]) =>
+      if (job.path !== path) {
+        for (const [element] of job.messages) {
+          if (element.isConnected && !this.translatedMessages.has(element)) this.reobserveAfterJob.add(element);
+        }
+        job.controller.abort();
+      } else if (!job.messages.some(([element]) =>
           element.isConnected && !job.invalidated.has(element))) job.controller.abort();
     }
   }
@@ -284,12 +347,17 @@ export class MessageTranslationObserver {
   }
 
   private enqueueJob(messages: Array<[HTMLElement, string]>, settings: Awaited<ReturnType<typeof getSettings>>, batch: boolean): void {
-    const job: TranslationJob = { controller: new AbortController(), path: location.pathname, messages, invalidated: new Set() };
+    const job: TranslationJob = { controller: new AbortController(), path: routeKey(), messages, invalidated: new Set() };
     const signal = job.controller.signal;
     for (const [element] of messages) this.inFlightMessages.add(element);
     this.jobs.add(job);
     void this.translationQueue.add(async () => {
-      if (!this.active || signal.aborted || job.path !== location.pathname) return;
+      if (!this.active || signal.aborted || job.path !== routeKey()) {
+        if (job.path !== routeKey()) for (const [element] of messages) {
+          if (element.isConnected && !this.translatedMessages.has(element)) this.reobserveAfterJob.add(element);
+        }
+        return;
+      }
       const live = messages.filter(([element]) => element.isConnected && !job.invalidated.has(element));
       if (!live.length) return;
       try {
@@ -306,7 +374,7 @@ export class MessageTranslationObserver {
         this.inFlightMessages.delete(element);
         if (this.reobserveAfterJob.has(element)) {
           this.reobserveAfterJob.delete(element);
-          if (job.path === location.pathname) this.reobserve(element);
+          this.reobserve(element);
         }
       }
     });
@@ -317,29 +385,11 @@ export class MessageTranslationObserver {
     this.active = true;
     void this.refreshSurfaceSettings();
 
-    // Add existing messages to observation list
-    // Use multiple selectors for better compatibility
-    const existingMessages = document.querySelectorAll(
-      '[id^="chat-messages-"], [id^="message-content-"]'
-    );
-    const uniqueMessages = new Set<HTMLElement>();
+    this.observedPath = routeKey();
+    window.addEventListener('popstate', this.synchronizeRoute);
+    this.navigation?.addEventListener('currententrychange', this.synchronizeRoute);
 
-    existingMessages.forEach((el) => {
-      // If it's a message-content element, find its parent message container
-      if (el.id?.startsWith('message-content-')) {
-        const messageContainer = el.closest('[id^="chat-messages-"]') as HTMLElement;
-        if (messageContainer) {
-          uniqueMessages.add(messageContainer);
-        } else {
-          // No container found, observe the element itself
-          uniqueMessages.add(el as HTMLElement);
-        }
-      } else {
-        uniqueMessages.add(el as HTMLElement);
-      }
-    });
-
-    uniqueMessages.forEach((msg) => this.observeMessage(msg));
+    this.scanMessages(document.body);
 
     // Monitor new messages
     this.mutationObserver.observe(document.body, {
@@ -348,7 +398,7 @@ export class MessageTranslationObserver {
       characterData: true,
     });
 
-    console.log(`[MessageObserver] Observing ${uniqueMessages.size} existing messages`);
+
   }
 
   async refreshSurfaceSettings(): Promise<void> {
@@ -358,12 +408,25 @@ export class MessageTranslationObserver {
   }
 
   private observeMessage(element: HTMLElement) {
-    if (this.observedMessages.has(element) || isSearchSurface(element)) return;
+    if (isCompactPreview(element)) return;
     const message = createDiscordMessage(element);
-    if (message) {
-      this.observedMessages.set(element, message.id);
-      this.intersectionObserver.observe(element);
-    }
+    if (!message) return;
+    const previous = this.observedMessages.get(element);
+    if (previous === message.id) return;
+    if (previous !== undefined) {
+      // If a recycled DOM element changes identity, clear views before reusing it.
+      for (const source of this.sourceStates.get(element)?.keys() ?? []) {
+        this.translatedElements.delete(source);
+        if (element === source || element.contains(source)) clearTranslationView(source);
+      }
+      this.sourceStates.delete(element);
+      this.translatedMessages.delete(element);
+      this.pendingMessages.delete(element);
+      this.requeueChanged(element);
+    } else if (this.sourceStates.has(element)) this.reconcileMessage(element, true);
+    this.observedMessages.set(element, message.id);
+    if (!this.inFlightMessages.has(element) && !this.translatedMessages.has(element)) this.intersectionObserver.observe(element);
+    else if (this.inFlightMessages.has(element)) this.reobserveAfterJob.add(element);
   }
 
   /**
@@ -398,6 +461,7 @@ export class MessageTranslationObserver {
    */
   private async processPendingMessages() {
     if (!this.active) return;
+    this.synchronizeRoute();
     if (this.pendingMessages.size === 0) {
       this.scheduleSurfaceWork();
       return;
@@ -704,6 +768,7 @@ export class MessageTranslationObserver {
     | { kind: 'structured'; element: HTMLElement; parent: HTMLElement; entries: BlockEntry[]; embed: boolean; bilingual?: BilingualLayout; groupId: string; state: SourceState }
     | null {
     const isReplyContext = item.element.closest('[id^="message-reply-context-"]') !== null;
+    if (isReplyContext && !canUseCompactText(item.element)) return null;
 
     const embed = item.type === 'embed-section';
     // A reply preview can be truncated and share a Discord message ID
@@ -958,8 +1023,17 @@ export class MessageTranslationObserver {
       return;
     }
 
-    // Check if parent has message-reply-context-* (reply preview context)
-    const isReplyContext = contentElement.closest('[id^="message-reply-context-"]') !== null;
+    // Reply previews are part of Discord's fixed-height navigation row.
+    if (contentElement.closest('[id^="message-reply-context-"]')) {
+      if (!canUseCompactText(contentElement)) return;
+      const preview = document.createElement('span');
+      preview.className = 'discord-translator-translation basa-compact-reply';
+      preview.textContent = translation;
+      const position = getComputedStyle(contentElement).position;
+      if (!position || position === 'static') preview.setAttribute('data-basa-anchor', '');
+      contentElement.appendChild(preview);
+      return;
+    }
 
     // Create a wrapper for original content if it doesn't exist
     let originalWrapper = contentElement.querySelector('.discord-translator-original') as HTMLElement | null;
@@ -982,8 +1056,6 @@ export class MessageTranslationObserver {
 
     if (mode === 'replace' && originalWrapper) {
       originalWrapper.style.display = 'none';
-    } else if (isReplyContext) {
-      translationSpan.style.marginInlineStart = '0.35em';
     } else {
       translationSpan.style.display = 'block';
     }
@@ -1023,6 +1095,8 @@ export class MessageTranslationObserver {
   stop() {
     console.log('[MessageObserver] Stopping...');
     this.active = false;
+    window.removeEventListener('popstate', this.synchronizeRoute);
+    this.navigation?.removeEventListener('currententrychange', this.synchronizeRoute);
     this.requestEpoch++;
     for (const job of this.jobs) job.controller.abort();
     this.jobs.clear();

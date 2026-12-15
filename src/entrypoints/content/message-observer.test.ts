@@ -117,6 +117,61 @@ describe('MessageTranslationObserver', () => {
     expect(content.querySelector(translated)?.textContent).toBe('수정 후.');
   });
 
+  it('re-arms a visible message retained across several client-side channel changes', async () => {
+    const originalPath = location.pathname;
+    const node = message(101, 'Retained message.');
+    document.body.append(node);
+    let resolveOld!: (value: string) => void;
+    vi.mocked(translateMessage)
+      .mockImplementationOnce(() => new Promise(resolve => { resolveOld = resolve; }))
+      .mockResolvedValueOnce('최신 번역.');
+    observer.start();
+    await show(node);
+    const oldSignal = vi.mocked(translateMessage).mock.calls[0]![3]!;
+    try {
+      for (const path of ['/channels/1/2', '/channels/1/3', '/channels/1/4']) {
+        history.pushState({}, '', path);
+        onMutation([{ type: 'childList', target: document.body, addedNodes: [], removedNodes: [] } as unknown as MutationRecord]);
+      }
+      expect(oldSignal.aborted).toBe(true);
+      await show(node);
+      expect(translateMessage).toHaveBeenCalledTimes(1);
+      resolveOld('오래된 번역.');
+      await vi.advanceTimersByTimeAsync(120);
+      expect(node.querySelector(translated)).toBeNull();
+      expect(observe).toHaveBeenCalledTimes(2);
+      await show(node);
+      expect(node.querySelector(translated)?.textContent).toBe('최신 번역.');
+    } finally { history.replaceState({}, '', originalPath); }
+  });
+
+  it('observes a detached message element when Discord mounts the same node again', async () => {
+    const node = message(101, 'Retained message.');
+    document.body.append(node);
+    vi.mocked(translateMessage).mockResolvedValue('다시 번역.');
+    observer.start();
+    node.remove();
+    onMutation([{ type: 'childList', target: document.body, addedNodes: [], removedNodes: [node] } as unknown as MutationRecord]);
+    expect(unobserve).toHaveBeenCalledWith(node);
+    document.body.append(node);
+    onMutation([{ type: 'childList', target: document.body, addedNodes: [node], removedNodes: [] } as unknown as MutationRecord]);
+    expect(observe).toHaveBeenCalledTimes(2);
+    await show(node);
+    expect(node.querySelector(translated)?.textContent).toBe('다시 번역.');
+  });
+
+  it.each(['searchResult_fixture', 'mainCard_fixture'])('does not append chat-style bilingual views to compact preview %s', async (className) => {
+    const search = document.createElement('div');
+    search.className = className;
+    const node = message(101, 'Search preview');
+    search.append(node);
+    document.body.append(search);
+    observer.start();
+    await show(node);
+    expect(translateMessage).not.toHaveBeenCalled();
+    expect(node.querySelector(translated)).toBeNull();
+  });
+
   it('separates the cache identity of a reply preview and the full message', async () => {
     const node = message(101, 'Full message.');
     node.insertAdjacentHTML('afterbegin', '<div id="message-reply-context-99"><div id="message-content-101">Preview.</div></div>');
@@ -129,7 +184,7 @@ describe('MessageTranslationObserver', () => {
     });
     observer.start();
     await show(node);
-    expect(node.querySelector('[id^="message-reply-context-"] ' + translated)?.textContent).toBe('미리보기.');
+    expect(node.querySelector('[id^="message-reply-context-"] .basa-compact-reply')?.textContent).toBe('미리보기.');
     expect(node.querySelector(':scope > [id^="message-content-"] ' + translated)?.textContent).toBe('전체 메시지.');
   });
 

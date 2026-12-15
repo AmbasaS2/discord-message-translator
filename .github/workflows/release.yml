@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: Package version to publish (for example 2.1.9)
+        description: Package version to publish (for example 2.1.10)
         required: true
         type: string
   push:
@@ -35,7 +35,7 @@ jobs:
       - name: Check requested version
         id: version
         env:
-          REQUESTED: ${{ github.event_name == 'workflow_dispatch' && inputs.version || '2.1.9' }}
+          REQUESTED: ${{ github.event_name == 'workflow_dispatch' && inputs.version || '2.1.10' }}
         run: |
           VERSION="$(node -p 'require("./package.json").version')"
           [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
@@ -45,6 +45,7 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm type-check
       - run: pnpm test --run
+      - run: pnpm test:layout
       - run: pnpm build
       - name: Package and verify
         env:

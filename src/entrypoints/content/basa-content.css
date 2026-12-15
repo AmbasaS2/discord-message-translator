@@ -68,36 +68,63 @@
   resize: vertical;
 }
 
-[data-basa-translation]::after,
 .discord-translator-translation {
   color: var(--text-subtle, var(--text-muted, inherit));
 }
 
+/* Text-only previews retain their original dimensions, accessible text and
+   native controls. No translated content participates in the card/row flow. */
+[data-basa-translation][data-basa-anchor],
+[id^="message-content-"]:has(> .basa-compact-reply[data-basa-anchor]) {
+  position: relative;
+}
+
+[data-basa-translation]:not(:hover):not(:focus-within),
+[data-basa-translation]:not(:hover):not(:focus-within) *,
+[id^="message-content-"]:has(> .basa-compact-reply):not(:hover):not(:focus-within),
+[id^="message-content-"]:has(> .basa-compact-reply):not(:hover):not(:focus-within) > :not(.basa-compact-reply),
+[id^="message-content-"]:has(> .basa-compact-reply):not(:hover):not(:focus-within) > :not(.basa-compact-reply) * {
+  -webkit-text-fill-color: transparent !important;
+  text-shadow: none !important;
+}
+
+[data-basa-translation]::after,
+.basa-compact-reply {
+  position: absolute !important;
+  inset: 0;
+  box-sizing: border-box;
+  padding: inherit;
+  display: block !important;
+  overflow: hidden;
+  color: inherit;
+  -webkit-text-fill-color: currentColor !important;
+  font: inherit;
+  line-height: inherit;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  pointer-events: none;
+  text-decoration: none;
+}
+
 [data-basa-translation]::after {
   content: attr(data-basa-translation);
-  display: block;
-  font-size: .95em;
-  font-weight: normal;
+}
+
+[data-basa-surface="forum-body"][data-basa-translation]::after,
+[data-basa-surface="search"][data-basa-translation]::after {
   white-space: normal;
   overflow-wrap: anywhere;
+  text-overflow: clip;
+  display: -webkit-box !important;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
 }
-[data-basa-label-mode="nav"] {
-  font-size: 0 !important;
-}
-[data-basa-label-mode="nav"]::after {
-  display: inline-block;
-  max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: 14px;
-  color: inherit;
-  font-weight: inherit;
-  vertical-align: middle;
-}
-[data-basa-label-mode="nav"]:hover::after,
-[data-basa-label-mode="nav"]:focus-within::after {
-  content: attr(data-basa-original);
+
+[data-basa-translation]:hover::after,
+[data-basa-translation]:focus-within::after,
+[id^="message-content-"]:hover > .basa-compact-reply,
+[id^="message-content-"]:focus-within > .basa-compact-reply {
+  visibility: hidden;
 }
 
 /* One translation follows each selected source unit; original nodes are retained. */
