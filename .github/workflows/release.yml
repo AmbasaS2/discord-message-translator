@@ -1,0 +1,91 @@
+name: Verified Chrome release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Package version to publish (for example 2.1.9)
+        required: true
+        type: string
+  push:
+    branches: [main]
+    paths: ['.github/workflows/release.yml']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: chrome-release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.repository == 'AmbasaS2/discord-message-translator' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Check requested version
+        id: version
+        env:
+          REQUESTED: ${{ github.event_name == 'workflow_dispatch' && inputs.version || '2.1.9' }}
+        run: |
+          VERSION="$(node -p 'require("./package.json").version')"
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$VERSION" = "$REQUESTED"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+      - uses: pnpm/action-setup@v4
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm type-check
+      - run: pnpm test --run
+      - run: pnpm build
+      - name: Package and verify
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib, zipfile
+          source = pathlib.Path('.output/chrome-mv3')
+          name = f"discord-message-translator-basa-{os.environ['VERSION']}-chrome-mv3.zip"
+          with zipfile.ZipFile(name, 'w', zipfile.ZIP_DEFLATED) as archive:
+              for path in sorted(source.rglob('*')):
+                  if path.is_file():
+                      archive.write(path, path.relative_to(source))
+          with zipfile.ZipFile(name) as archive:
+              assert archive.testzip() is None
+              assert json.loads(archive.read('manifest.json'))['version'] == os.environ['VERSION']
+              assert archive.read('LICENSE') == pathlib.Path('LICENSE').read_bytes()
+              assert 'ICON-NOTICE.txt' in archive.namelist()
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chrome-release
+          path: discord-message-translator-basa-*-chrome-mv3.zip
+          if-no-files-found: error
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: chrome-release
+      - name: Publish verified package
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.build.outputs.version }}
+          TARGET: ${{ github.sha }}
+        run: |
+          gh release create "v$VERSION" "discord-message-translator-basa-$VERSION-chrome-mv3.zip" \
+            --target "$TARGET" --title "Basa $VERSION" --generate-notes --latest
+          gh release view "v$VERSION" --json tagName,url,assets
